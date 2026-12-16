@@ -332,6 +332,7 @@ async function mountCard(t, { doc = fakeDocument(), hass = fakeHass(), config = 
   const attrs = new Map();
   const container = {
     classList: fakeClassList(),
+    style: { background: "" },
     offsetHeight: 219,
     contains: (node) => node === container,
     hasAttribute: (name) => attrs.has(name),
@@ -356,7 +357,7 @@ async function mountCard(t, { doc = fakeDocument(), hass = fakeHass(), config = 
   const nodes = {
     ".frame": { style: {} },
     "ha-card": container,
-    ".stage": Object.assign(new EventTarget(), { classList: fakeClassList() }),
+    ".stage": Object.assign(new EventTarget(), { classList: fakeClassList(), style: { transform: "" } }),
     ".video": videoNode,
     ".overlay": new EventTarget(),
     ".zoom-pill": { classList: fakeClassList(), textContent: "" },
@@ -987,5 +988,383 @@ test("fullscreen digital zoom", async (t) => {
     assert.equal(el._zoom.scale, 3);
     assert.equal(el._zoom.x, 100);
     assert.equal(el._zoom.y, 112);
+  });
+});
+
+test("swipe-down, volume storage, iOS detector and video lookup helpers", () => {
+  // evaluateSwipeDismiss thresholds and guards.
+  assert.deepEqual(card.evaluateSwipeDismiss({ dx: 0, dy: 120, durationMs: 100, scale: 2 }), { axis: "none", progress: 0, dismiss: false });
+  assert.deepEqual(card.evaluateSwipeDismiss({ dx: 0, dy: 8, durationMs: 50, scale: 1 }), { axis: "none", progress: 0, dismiss: false });
+  assert.deepEqual(card.evaluateSwipeDismiss({ dx: 0, dy: -40, durationMs: 50, scale: 1 }), { axis: "none", progress: 0, dismiss: false });
+  assert.deepEqual(card.evaluateSwipeDismiss({ dx: 45, dy: 20, durationMs: 100, scale: 1 }), { axis: "horizontal", progress: 0, dismiss: false });
+  const byDistance = card.evaluateSwipeDismiss({ dx: 5, dy: 90, durationMs: 500, scale: 1 });
+  assert.equal(byDistance.axis, "vertical");
+  assert.equal(byDistance.dismiss, true);
+  assert.ok(byDistance.progress > 0 && byDistance.progress < 1);
+  const byVelocity = card.evaluateSwipeDismiss({ dx: 2, dy: 40, durationMs: 60, scale: 1 });
+  assert.equal(byVelocity.axis, "vertical");
+  assert.equal(byVelocity.dismiss, true);
+  const snapBack = card.evaluateSwipeDismiss({ dx: 2, dy: 40, durationMs: 200, scale: 1 });
+  assert.equal(snapBack.axis, "vertical");
+  assert.equal(snapBack.dismiss, false);
+
+  // readSavedVolume / writeSavedVolume clamp, fallback and zero preservation.
+  const store = new Map();
+  const storage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+  };
+  assert.equal(card.readSavedVolume(storage), card.DEFAULT_VOLUME);
+  assert.equal(card.writeSavedVolume(0.45, storage), 0.45);
+  assert.equal(card.readSavedVolume(storage), 0.45);
+  assert.equal(card.writeSavedVolume(0, storage), null, "zero does not overwrite saved volume");
+  assert.equal(card.readSavedVolume(storage), 0.45);
+  assert.equal(card.writeSavedVolume(1.8, storage), 1);
+  assert.equal(card.readSavedVolume(storage), 1);
+  store.set(card.VOLUME_STORAGE_KEY, "not-a-number");
+  assert.equal(card.readSavedVolume(storage), card.DEFAULT_VOLUME);
+  store.set(card.VOLUME_STORAGE_KEY, "-0.5");
+  assert.equal(card.readSavedVolume(storage), card.DEFAULT_VOLUME);
+  const throwingStorage = { getItem() { throw new Error("blocked"); }, setItem() { throw new Error("blocked"); } };
+  assert.equal(card.readSavedVolume(throwingStorage), card.DEFAULT_VOLUME);
+  assert.equal(card.writeSavedVolume(0.5, throwingStorage), 0.5);
+
+  // isIosMuteOnly detection.
+  assert.equal(card.isIosMuteOnly({ userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)" }), true);
+  assert.equal(card.isIosMuteOnly({ userAgent: "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)" }), true);
+  assert.equal(card.isIosMuteOnly({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", platform: "MacIntel", maxTouchPoints: 5 }), true);
+  assert.equal(card.isIosMuteOnly({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", platform: "MacIntel", maxTouchPoints: 0 }), false);
+  assert.equal(card.isIosMuteOnly({ userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8)" }), false);
+  assert.equal(card.isIosMuteOnly(null), false);
+
+  // findVideoElement traverses nested HA shadow roots.
+  const leafVideo = { tagName: "VIDEO", muted: false, volume: 1 };
+  const nestedTree = {
+    tagName: "HUI-PICTURE-ENTITY-CARD",
+    shadowRoot: {
+      children: [{
+        tagName: "HA-CAMERA-STREAM",
+        shadowRoot: {
+          children: [{
+            tagName: "HA-HLS-PLAYER",
+            shadowRoot: { children: [leafVideo] },
+          }],
+        },
+      }],
+    },
+  };
+  assert.equal(card.findVideoElement(nestedTree), leafVideo);
+  assert.equal(card.findVideoElement({ tagName: "DIV", children: [] }), null);
+});
+
+test("bottom-right fullscreen, swipe-down exit, and live audio volume", async (t) => {
+  const previousWindow = globalThis.window;
+  const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const store = new Map();
+  const mockStorage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+  };
+  let nextVideo = null;
+  t.after(() => {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+    if (previousNavigator) Object.defineProperty(globalThis, "navigator", previousNavigator);
+  });
+  globalThis.window = {
+    localStorage: mockStorage,
+    loadCardHelpers: async () => ({
+      createCardElement: (config) => {
+        const video = nextVideo;
+        return {
+          config,
+          nodeType: 1,
+          children: [],
+          shadowRoot: video ? { children: [{ shadowRoot: { children: [video] } }] } : null,
+        };
+      },
+    }),
+  };
+
+  function makeEvent(type, props = {}, options = {}) {
+    const { target, ...rest } = props;
+    const ev = Object.assign(new Event(type, options), rest);
+    if (target !== undefined) Object.defineProperty(ev, "target", { value: target, configurable: true });
+    return ev;
+  }
+
+  function catcherTarget() {
+    const classList = fakeClassList();
+    classList.toggle("catcher", true);
+    const node = { classList, dataset: { action: "toggle-controls" } };
+    node.closest = () => node;
+    return node;
+  }
+
+  await t.test("fullscreen button renders in bottom-right (inline & fullscreen, idle & live, with/without More)", async (t) => {
+    // Live camera with More controls: fullscreen is docked beside More in .bottom-right, not in .top .actions.
+    const { el, click } = await mountCard(t);
+    const topMatch = el._overlay.innerHTML.match(/<div class="top">.*?<\/div><\/div>/s);
+    assert.ok(topMatch);
+    assert.doesNotMatch(topMatch[0], /data-action="fullscreen"/);
+    assert.match(el._overlay.innerHTML, /<div class="bottom-right glass"><button[^>]*data-action="menu"[^>]*>.*?<button[^>]*data-action="fullscreen"/);
+
+    // Inline hidden controls: fullscreen stays visible solo with .subtle low-profile styling,
+    // and entering fullscreen from it unhides controls so focus restores cleanly.
+    await click("toggle-controls");
+    assert.match(el._overlay.innerHTML, /<div class="bottom-right glass subtle"><button[^>]*data-action="fullscreen"/);
+    assert.doesNotMatch(el._overlay.innerHTML, /data-action="menu"/);
+    let focused = false;
+    el.shadowRoot.activeElement = { dataset: { action: "fullscreen" } };
+    el._overlay.querySelector = (sel) => (sel === '[data-action="fullscreen"]' ? { focus: () => { focused = true; } } : null);
+    await click("fullscreen");
+    assert.equal(el._controlsHidden, false, "entering fullscreen from inline hidden mode unhides controls");
+    assert.equal(focused, true, "fullscreen button focus restores after entering from inline hidden mode");
+    el.shadowRoot.activeElement = null;
+    delete el._overlay.querySelector;
+    await click("fullscreen");
+
+    // Fullscreen hidden controls: fullscreen button hides with the controls overlay.
+    await click("fullscreen");
+    assert.match(el._overlay.innerHTML, /<div class="bottom-right glass">.*?data-action="fullscreen" title="Exit fullscreen"/);
+    await click("toggle-controls");
+    assert.doesNotMatch(el._overlay.innerHTML, /data-action="fullscreen"/);
+    await click("toggle-controls");
+    await click("fullscreen");
+
+    // Idle retained still (autoplay: false) and minimal camera without More controls renders fullscreen solo.
+    const minimalHass = {
+      entities: { "camera.porch": { entity_id: "camera.porch", platform: "eufy_event_gateway", device_id: "porch" } },
+      states: { "camera.porch": { entity_id: "camera.porch", state: "idle", attributes: { friendly_name: "Porch" } } },
+    };
+    const solo = await mountCard(t, { hass: minimalHass, config: { entity: "camera.porch", autoplay: false } });
+    assert.match(solo.el._overlay.innerHTML, /data-action="play"/);
+    assert.match(solo.el._overlay.innerHTML, /<div class="bottom-right glass"><button[^>]*data-action="fullscreen"/);
+    assert.doesNotMatch(solo.el._overlay.innerHTML, /data-action="menu"/);
+  });
+
+  await t.test("swipe-down exits fullscreen by distance or velocity, snaps back otherwise, and respects zoom/control guards", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const { el, doc, container, click } = await mountCard(t);
+    const target = catcherTarget();
+
+    // Ignored inline.
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 1, pointerType: "touch", clientX: 200, clientY: 100, target }));
+    el._stage.dispatchEvent(makeEvent("pointermove", { pointerId: 1, pointerType: "touch", clientX: 200, clientY: 240, target }));
+    assert.equal(el._stage.style.transform, "");
+
+    await click("fullscreen");
+    assert.equal(el._fullscreen, "native");
+
+    // Below threshold -> tracks finger then snaps back smoothly.
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 2, pointerType: "touch", clientX: 200, clientY: 100, target }));
+    t.mock.timers.tick(300);
+    el._stage.dispatchEvent(makeEvent("pointermove", { pointerId: 2, pointerType: "touch", clientX: 202, clientY: 150, target }));
+    assert.equal(el._stage.style.transform, "translateY(50px)");
+    assert.match(container.style.background, /^rgba\(0, 0, 0,/);
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 2, pointerType: "touch", clientX: 202, clientY: 150, target }));
+    assert.equal(el._fullscreen, "native", "short slow drag does not dismiss");
+    assert.equal(el._stage.style.transform, "");
+    assert.equal(container.style.background, "");
+    assert.equal(el._stage.classList.contains("swipe-snap"), true);
+    t.mock.timers.tick(250);
+    assert.equal(el._stage.classList.contains("swipe-snap"), false);
+
+    // Horizontal swipe is rejected and does not translate stage.
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 3, pointerType: "touch", clientX: 200, clientY: 100, target }));
+    el._stage.dispatchEvent(makeEvent("pointermove", { pointerId: 3, pointerType: "touch", clientX: 260, clientY: 120, target }));
+    assert.equal(el._stage.style.transform, "");
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 3, pointerType: "touch", clientX: 260, clientY: 120, target }));
+    assert.equal(el._fullscreen, "native");
+
+    // Touch starting on interactive control (input/button/label) is ignored.
+    const inputTarget = { closest: (sel) => (sel.includes("input") ? {} : null) };
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 4, pointerType: "touch", clientX: 200, clientY: 100, target: inputTarget }));
+    el._stage.dispatchEvent(makeEvent("pointermove", { pointerId: 4, pointerType: "touch", clientX: 200, clientY: 250, target: inputTarget }));
+    assert.equal(el._stage.style.transform, "");
+
+    // When zoomed (scale > 1), 1-finger downward drag pans instead of swiping to exit.
+    el._applyZoom({ scale: 2, x: 0, y: 0 }, { showPill: false });
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 5, pointerType: "touch", clientX: 200, clientY: 100, target }));
+    el._stage.dispatchEvent(makeEvent("pointermove", { pointerId: 5, pointerType: "touch", clientX: 200, clientY: 220, target }));
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 5, pointerType: "touch", clientX: 200, clientY: 220, target }));
+    assert.equal(el._fullscreen, "native");
+    assert.equal(el._stage.style.transform, "");
+    el._resetZoom(false);
+
+    // pointercancel cleans up in-flight swipe.
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 6, pointerType: "touch", clientX: 200, clientY: 100, target }));
+    el._stage.dispatchEvent(makeEvent("pointermove", { pointerId: 6, pointerType: "touch", clientX: 200, clientY: 180, target }));
+    assert.equal(el._stage.style.transform, "translateY(80px)");
+    doc.dispatchEvent(makeEvent("pointercancel", { pointerId: 6, pointerType: "touch", clientX: 200, clientY: 180, target }));
+    assert.equal(el._fullscreen, "native");
+    assert.equal(el._stage.style.transform, "");
+    assert.equal(container.style.background, "");
+
+    // Multi-touch cancels an in-flight swipe, and lifting one finger back to 1x does not re-enable swipe.
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 11, pointerType: "touch", clientX: 200, clientY: 100, target }));
+    el._stage.dispatchEvent(makeEvent("pointermove", { pointerId: 11, pointerType: "touch", clientX: 200, clientY: 160, target }));
+    assert.equal(el._stage.style.transform, "translateY(60px)");
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 12, pointerType: "touch", clientX: 240, clientY: 160, target }));
+    assert.equal(el._stage.style.transform, "", "second finger cancels swipe");
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 12, pointerType: "touch", clientX: 240, clientY: 160, target }));
+    el._stage.dispatchEvent(makeEvent("pointermove", { pointerId: 11, pointerType: "touch", clientX: 200, clientY: 280, target }));
+    assert.equal(el._stage.style.transform, "", "remaining finger from pinch does not start swipe-down");
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 11, pointerType: "touch", clientX: 200, clientY: 280, target }));
+    assert.equal(el._fullscreen, "native");
+
+    // touchcancel resets an in-flight swipe cleanly.
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 13, pointerType: "touch", clientX: 200, clientY: 100, target }));
+    el._stage.dispatchEvent(makeEvent("pointermove", { pointerId: 13, pointerType: "touch", clientX: 200, clientY: 170, target }));
+    assert.equal(el._stage.style.transform, "translateY(70px)");
+    doc.dispatchEvent(new Event("touchcancel"));
+    assert.equal(el._stage.style.transform, "");
+    assert.equal(el._pointers.size, 0);
+
+    // Curved thumb swipe after vertical lock still dismisses when dy >= 90.
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 7, pointerType: "touch", clientX: 200, clientY: 100, target }));
+    t.mock.timers.tick(200);
+    el._stage.dispatchEvent(makeEvent("pointermove", { pointerId: 7, pointerType: "touch", clientX: 200, clientY: 140, target }));
+    t.mock.timers.tick(200);
+    el._stage.dispatchEvent(makeEvent("pointermove", { pointerId: 7, pointerType: "touch", clientX: 320, clientY: 200, target }));
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 7, pointerType: "touch", clientX: 320, clientY: 200, target }));
+    await Promise.resolve();
+    assert.equal(el._fullscreen, null);
+    assert.equal(el._stage.style.transform, "");
+
+    // Fast downward flick (>= 0.5 px/ms) dismisses fallback fullscreen too.
+    container.requestFullscreen = undefined;
+    await click("fullscreen");
+    assert.equal(el._fullscreen, "fallback");
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 8, pointerType: "touch", clientX: 200, clientY: 100, target }));
+    t.mock.timers.tick(50);
+    el._stage.dispatchEvent(makeEvent("pointermove", { pointerId: 8, pointerType: "touch", clientX: 200, clientY: 145, target }));
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 8, pointerType: "touch", clientX: 200, clientY: 145, target }));
+    assert.equal(el._fullscreen, null);
+
+    // disconnectedCallback cleans up active swipe transforms and touchcancel listener.
+    await click("fullscreen");
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 14, pointerType: "touch", clientX: 200, clientY: 100, target }));
+    el._stage.dispatchEvent(makeEvent("pointermove", { pointerId: 14, pointerType: "touch", clientX: 200, clientY: 165, target }));
+    assert.equal(el._stage.style.transform, "translateY(65px)");
+    el.disconnectedCallback();
+    assert.equal(el._stage.style.transform, "");
+    assert.equal(container.style.background, "");
+    assert.equal(getEventListeners(doc, "touchcancel").length, 0);
+  });
+
+  await t.test("live audio volume gating, mute-by-default, slider persistence, and iOS mute-only mode", async (t) => {
+    store.clear();
+    store.set(card.VOLUME_STORAGE_KEY, "0.65");
+    Object.defineProperty(globalThis, "navigator", {
+      value: { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", platform: "Win32", maxTouchPoints: 0 },
+      configurable: true,
+    });
+
+    // Hidden when Live audio switch is missing.
+    nextVideo = Object.assign(new EventTarget(), { tagName: "VIDEO", muted: false, volume: 1 });
+    const noAudio = await mountCard(t);
+    assert.doesNotMatch(noAudio.el._overlay.innerHTML, /data-action="audio-mute"/);
+
+    // Hidden when Live audio switch is off.
+    const hassOff = fakeHass();
+    hassOff.entities["switch.office_live_audio"] = {
+      entity_id: "switch.office_live_audio", platform: "eufy_event_gateway", device_id: "s350", translation_key: "camera_live_audio",
+    };
+    hassOff.states["switch.office_live_audio"] = { entity_id: "switch.office_live_audio", state: "off", attributes: {} };
+    const audioOff = await mountCard(t, { hass: hassOff });
+    assert.doesNotMatch(audioOff.el._overlay.innerHTML, /data-action="audio-mute"/);
+
+    // Hidden when Live audio switch is on but card is idle (autoplay: false).
+    const hassIdle = fakeHass();
+    hassIdle.entities["switch.office_live_audio"] = {
+      entity_id: "switch.office_live_audio", platform: "eufy_event_gateway", device_id: "s350", translation_key: "camera_live_audio",
+    };
+    hassIdle.states["switch.office_live_audio"] = { entity_id: "switch.office_live_audio", state: "on", attributes: {} };
+    const idleCard = await mountCard(t, { hass: hassIdle, config: { autoplay: false } });
+    assert.doesNotMatch(idleCard.el._overlay.innerHTML, /data-action="audio-mute"/);
+
+    // Shown when Live audio switch is on (including experimental key) and live video is active.
+    const hassOn = fakeHass();
+    hassOn.entities["switch.office_live_audio"] = {
+      entity_id: "switch.office_live_audio", platform: "eufy_event_gateway", device_id: "s350", translation_key: "camera_live_audio_experimental",
+    };
+    hassOn.states["switch.office_live_audio"] = { entity_id: "switch.office_live_audio", state: "on", attributes: {} };
+    const videoEl = Object.assign(new EventTarget(), { tagName: "VIDEO", muted: false, volume: 1 });
+    nextVideo = videoEl;
+    const { el, click, disconnect } = await mountCard(t, { hass: hassOn });
+    assert.match(el._overlay.innerHTML, /data-action="audio-mute"[^>]*aria-pressed="true"/);
+    assert.match(el._overlay.innerHTML, /data-action="audio-volume"/);
+    assert.equal(videoEl.muted, true, "live stream always starts muted");
+
+    // Unmuting restores persisted volume (0.65).
+    await click("audio-mute");
+    assert.equal(el._muted, false);
+    assert.equal(videoEl.muted, false);
+    assert.equal(videoEl.volume, 0.65);
+
+    // Dragging slider to 0 mutes without overwriting saved volume.
+    el._onInput({ target: { dataset: { action: "audio-volume" }, value: "0" } });
+    assert.equal(el._muted, true);
+    assert.equal(videoEl.muted, true);
+    assert.equal(store.get(card.VOLUME_STORAGE_KEY), "0.65");
+
+    // Dragging slider > 0 unmutes, updates video.volume, and persists.
+    el._onInput({ target: { dataset: { action: "audio-volume" }, value: "0.4" } });
+    assert.equal(el._muted, false);
+    assert.equal(videoEl.muted, false);
+    assert.equal(videoEl.volume, 0.4);
+    assert.equal(store.get(card.VOLUME_STORAGE_KEY), "0.4");
+
+    // Android touch tap-to-reveal opens slider on unmute and collapses on focusout / outside tap.
+    el.ownerDocument.defaultView.matchMedia = () => ({ matches: true });
+    el._muted = true;
+    await click("audio-mute");
+    assert.equal(el._audioSliderOpen, true);
+    el._onFocusOut({ relatedTarget: null });
+    assert.equal(el._audioSliderOpen, false);
+    el._muted = true;
+    await click("audio-mute");
+    assert.equal(el._audioSliderOpen, true);
+    await click("pad");
+    assert.equal(el._audioSliderOpen, false, "tapping another control collapses audio slider");
+
+    // Lazy <video> mount via MutationObserver binds muted state and disconnects on teardown.
+    const lazyDoc = fakeDocument();
+    const observers = [];
+    lazyDoc.defaultView.MutationObserver = class {
+      constructor(cb) { this.cb = cb; this.disconnected = false; observers.push(this); }
+      observe() {}
+      disconnect() { this.disconnected = true; }
+    };
+    nextVideo = null;
+    const lazyCard = await mountCard(t, { doc: lazyDoc, hass: hassOn });
+    assert.ok(observers.length >= 1, "MutationObserver attached to video host");
+    const lazyVideo = Object.assign(new EventTarget(), { tagName: "VIDEO", muted: false, volume: 1 });
+    lazyCard.el._videoEl.shadowRoot = { children: [lazyVideo] };
+    observers[0].cb();
+    assert.equal(lazyVideo.muted, true, "lazily mounted video is muted immediately");
+    lazyCard.disconnect();
+    assert.ok(observers.every((o) => o.disconnected), "disconnect tears down all media MutationObservers");
+    assert.equal(getEventListeners(lazyVideo, "play").length, 0);
+
+    // Disconnect detaches video listeners cleanly.
+    disconnect();
+    assert.equal(getEventListeners(videoEl, "play").length, 0);
+    assert.equal(getEventListeners(videoEl, "loadedmetadata").length, 0);
+
+    // iOS renders mute-only toggle without range slider.
+    Object.defineProperty(globalThis, "navigator", {
+      value: { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X)", platform: "iPhone", maxTouchPoints: 5 },
+      configurable: true,
+    });
+    const iosVideo = Object.assign(new EventTarget(), { tagName: "VIDEO", muted: false, volume: 1 });
+    nextVideo = iosVideo;
+    const iosCard = await mountCard(t, { hass: hassOn });
+    assert.match(iosCard.el._overlay.innerHTML, /data-action="audio-mute"/);
+    assert.doesNotMatch(iosCard.el._overlay.innerHTML, /data-action="audio-volume"/);
+    assert.equal(iosVideo.muted, true);
+    await iosCard.click("audio-mute");
+    assert.equal(iosVideo.muted, false);
   });
 });

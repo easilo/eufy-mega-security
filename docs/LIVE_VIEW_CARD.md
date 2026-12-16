@@ -35,7 +35,8 @@ The card shows only the controls a camera already has as entities. If a control 
 | Light on, Light off | **More** menu | The light buttons |
 | Siren | Top right, after a confirmation | The camera siren |
 | Settings | Top right | Opens the camera's normal Home Assistant dialog |
-| Fullscreen | Top right, beside the eye button | Enters or exits fullscreen |
+| Fullscreen | Bottom right, beside **More** (or solo when no **More** menu exists) | Enters or exits fullscreen |
+| Live audio volume | Bottom left, when live video is active and the camera's **Live audio** switch is on | The camera's **Live audio** switch |
 
 Tap an empty part of the picture, or the eye button at the top right, to hide the controls and see the whole picture. Tap the picture again to bring them back. Results of a request stay visible while the controls are hidden.
 
@@ -45,7 +46,7 @@ Pan, tilt and zoom stay unavailable until the camera reports live video, because
 
 ## Fullscreen
 
-Tap **Enter fullscreen** beside the eye button. Tap **Exit fullscreen** to return to the dashboard, or press Escape. If the controls are hidden, tap the picture to bring them back.
+Tap **Enter fullscreen** in the bottom-right corner (beside **More**, or solo when no **More** menu is shown). Inline, the fullscreen button stays visible at low-profile contrast even when controls are hidden; in fullscreen, it hides and shows with the controls overlay on tap. Tap **Exit fullscreen** to return to the dashboard, press Escape, or swipe down on a touchscreen when unzoomed (1×) to dismiss fullscreen. If the controls are hidden, tap the picture to bring them back.
 
 Escape also cancels a pending fullscreen request. If you expand another card on the same dashboard, the previous fallback overlay closes first. Screen readers announce the **Fullscreen** button as pressed while the card is expanded.
 
@@ -53,9 +54,13 @@ Pan, tilt, zoom and the camera picker work as usual. **Camera settings** exits f
 
 The picture fits the screen in portrait and landscape, including both panes of a stacked view. You can also use the browser's native fullscreen exit when available.
 
-While in fullscreen, you can digitally zoom up to 5× and pan around the picture—pinch and drag on touchscreens, scroll-wheel and drag with a mouse, double-tap or double-click the picture to toggle 2.5×, or press `+`, `-`, and `0` on a keyboard. Digital zoom is local to the viewer (separate from the camera's optical lens controls) and resets to 1× when you exit fullscreen.
+While in fullscreen, you can digitally zoom up to 5× and pan around the picture—pinch and drag on touchscreens, scroll-wheel and drag with a mouse, double-tap or double-click the picture to toggle 2.5×, or press `+`, `-`, and `0` on a keyboard. Digital zoom is local to the viewer (separate from the camera's optical lens controls) and resets to 1× when you exit fullscreen. When zoomed above 1×, one-finger dragging pans the picture instead of swiping down to exit.
 
 If the browser or Companion App doesn't allow native fullscreen, the card expands in place and keeps its spot on the dashboard. App or browser bars may remain visible. If the dashboard clips the expanded view, the card automatically returns to its original size so you can still see the picture and reach the controls.
+
+## Live audio volume
+
+When a camera exposes a **Live audio** switch that is turned on and live video is playing, a mute/unmute control appears in the bottom-left corner (above the pan/tilt pad when the pad is open). Live streams always start muted; unmuting restores your last non-zero volume (saved in browser storage, default 70%). On desktop, hovering or focusing the control expands a horizontal volume slider; on Android/non-iOS touchscreens, tapping reveals the slider. On iOS and iPadOS, where WebKit treats video volume as read-only, the control simplifies to a mute/unmute toggle.
 
 ## What the results mean
 

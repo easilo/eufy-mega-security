@@ -49,6 +49,12 @@ export const CONTROL_KEYS = Object.freeze({
   }),
 });
 
+/** Translation keys for the optional Live audio switch entity. */
+export const LIVE_AUDIO_SWITCH_KEYS = Object.freeze([
+  "camera_live_audio",
+  "camera_live_audio_experimental",
+]);
+
 /**
  * Lens chips per model. The T8416 and T8E00 each have a wide lens and a 3x
  * telephoto. The gateway's optical step 1 selects the wide lens and step 2 the
@@ -89,6 +95,10 @@ const STRINGS = {
     enter_fullscreen: "Enter fullscreen",
     exit_fullscreen: "Exit fullscreen",
     fullscreen_unavailable: "Fullscreen is unavailable in this dashboard layout.",
+    audio: "Live audio",
+    mute: "Mute",
+    unmute: "Unmute",
+    volume: "Volume",
     more: "More controls",
     pan_tilt: "Pan and tilt",
     pan_tilt_short: "Pan/tilt",
@@ -231,6 +241,103 @@ export function formatZoom(scale) {
   return `${clamped.toFixed(1)}×`;
 }
 
+/** Swipe-down fullscreen dismiss thresholds. */
+export const SWIPE_LOCK_PX = 10;
+export const SWIPE_DISMISS_PX = 90;
+export const SWIPE_DISMISS_VELOCITY = 0.5;
+const SWIPE_FADE_DISTANCE_PX = 240;
+const SWIPE_SNAP_MS = 200;
+
+/**
+ * Evaluate a fullscreen swipe-down gesture.
+ * Active only when unzoomed (scale <= 1). Locks to vertical once dy > 10px and
+ * dy > |dx|, and dismisses at dy >= 90px or velocity >= 0.5 px/ms.
+ */
+export function evaluateSwipeDismiss({ dx = 0, dy = 0, durationMs = 0, scale = ZOOM_MIN } = {}) {
+  if (!Number.isFinite(scale) || scale > ZOOM_MIN) {
+    return { axis: "none", progress: 0, dismiss: false };
+  }
+  const x = Number.isFinite(dx) ? dx : 0;
+  const y = Number.isFinite(dy) ? dy : 0;
+  const absX = Math.abs(x);
+  const absY = Math.abs(y);
+  let axis = "none";
+  if (y > SWIPE_LOCK_PX && y > absX) axis = "vertical";
+  else if (absX > SWIPE_LOCK_PX && absX >= absY) axis = "horizontal";
+  if (axis !== "vertical") return { axis, progress: 0, dismiss: false };
+  const progress = Math.min(1, Math.max(0, y / SWIPE_FADE_DISTANCE_PX));
+  const ms = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
+  const velocity = ms > 0 ? y / ms : 0;
+  const dismiss = y >= SWIPE_DISMISS_PX || velocity >= SWIPE_DISMISS_VELOCITY;
+  return { axis, progress, dismiss };
+}
+
+/** Live audio volume storage and capability helpers. */
+export const VOLUME_STORAGE_KEY = "eufy_live_card_volume";
+export const DEFAULT_VOLUME = 0.7;
+
+function defaultStorage() {
+  try {
+    return globalThis.window?.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Read the persisted non-zero volume (0 < v <= 1), falling back to DEFAULT_VOLUME. */
+export function readSavedVolume(storage = defaultStorage()) {
+  try {
+    const raw = storage?.getItem?.(VOLUME_STORAGE_KEY);
+    if (raw === null || raw === undefined || raw === "") return DEFAULT_VOLUME;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_VOLUME;
+    return Math.min(1, parsed);
+  } catch {
+    return DEFAULT_VOLUME;
+  }
+}
+
+/** Persist a non-zero volume (0 < v <= 1). Zero is ignored so muting keeps the saved level. */
+export function writeSavedVolume(value, storage = defaultStorage()) {
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const clamped = Math.round(Math.min(1, value) * 100) / 100;
+  try {
+    storage?.setItem?.(VOLUME_STORAGE_KEY, String(clamped));
+  } catch {
+    // Private browsing or disabled storage.
+  }
+  return clamped;
+}
+
+/** Return true on iOS / iPadOS where WebKit treats HTMLMediaElement.volume as read-only. */
+export function isIosMuteOnly(nav = globalThis.navigator) {
+  if (!nav) return false;
+  const ua = String(nav.userAgent ?? "");
+  if (/\b(iPad|iPhone|iPod)\b/i.test(ua)) return true;
+  const platform = String(nav.platform ?? "");
+  const touchPoints = Number(nav.maxTouchPoints) || 0;
+  return platform === "MacIntel" && touchPoints > 1;
+}
+
+/** Locate the first <video> element inside nested Home Assistant shadow roots. */
+export function findVideoElement(root, maxDepth = 10) {
+  if (!root || maxDepth < 0) return null;
+  const queue = [[root, 0]];
+  const seen = new Set();
+  while (queue.length) {
+    const [node, depth] = queue.shift();
+    if (!node || seen.has(node) || depth > maxDepth) continue;
+    seen.add(node);
+    if (node.tagName?.toUpperCase?.() === "VIDEO") return node;
+    if (node.shadowRoot) queue.push([node.shadowRoot, depth + 1]);
+    const children = node.children ?? node.childNodes ?? [];
+    for (const child of children) {
+      if (child && typeof child === "object") queue.push([child, depth + 1]);
+    }
+  }
+  return null;
+}
+
 /** Fill {name} placeholders in a card string. */
 export function format(text, values = {}) {
   return text.replace(/\{(\w+)\}/g, (match, key) => (key in values ? String(values[key]) : match));
@@ -263,7 +370,8 @@ export function findControls(hass, cameraId) {
   for (const entry of Object.values(hass.entities)) {
     if (entry.device_id !== device || entry.platform !== DOMAIN) continue;
     const domain = entry.entity_id.split(".")[0];
-    const role = CONTROL_KEYS[domain]?.[entry.translation_key];
+    const role = CONTROL_KEYS[domain]?.[entry.translation_key]
+      ?? (domain === "switch" && LIVE_AUDIO_SWITCH_KEYS.includes(entry.translation_key) ? "liveAudio" : undefined);
     const state = hass.states?.[entry.entity_id];
     if (!role || !state || state.state === "unavailable") continue;
     if (role === "preset" || role === "presetDefault") {
@@ -472,18 +580,26 @@ const STYLE = `
   /* Keep the same picture card in the same shadow tree in both modes. */
   ha-card.fullscreen { position: fixed; inset: 0; width: 100vw; height: 100vh; width: 100dvw; height: 100dvh;
     max-width: none; max-height: none; margin: 0; padding: 0; border: 0; border-radius: 0; box-shadow: none;
-    z-index: 9999; background: #000; overscroll-behavior: contain; touch-action: none; }
-  ha-card.fullscreen::backdrop { background: #000; }
+    z-index: 9999; background: rgba(0, 0, 0, var(--eufy-backdrop-alpha, 1)); overscroll-behavior: contain; touch-action: none; }
+  ha-card.fullscreen::backdrop { background: rgba(0, 0, 0, var(--eufy-backdrop-alpha, 1)); }
+  ha-card.fullscreen.swipe-snap { transition: background 200ms ease; }
+  ha-card.fullscreen.swipe-snap::backdrop { transition: background 200ms ease; }
   ha-card.fullscreen .stage { width: 100%; height: 100%; max-width: none; margin: 0; overflow: hidden;
     display: grid; place-items: center; grid-template: 100% / 100%; --video-max-height: none; touch-action: none; }
+  ha-card.fullscreen .stage.swiping { will-change: transform; }
+  ha-card.fullscreen .stage.swipe-snap { transition: transform 200ms cubic-bezier(.2, .8, .2, 1); }
   ha-card.fullscreen .catcher { touch-action: none; }
   ha-card.fullscreen .video { width: min(100%, calc(100vh * var(--eufy-ratio, 16 / 9)));
     width: min(100%, calc(100dvh * var(--eufy-ratio, 16 / 9))); aspect-ratio: var(--eufy-ratio, 16 / 9); will-change: transform; }
   ha-card.fullscreen .overlay { inset: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
     env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
   ha-card.fullscreen .pad { min-width: 108px; min-height: 108px; }
-  ha-card.fullscreen .lens.beside-pad { left: max(124px, min(22%, 156px)); right: 8px; flex-wrap: wrap; }
+  ha-card.fullscreen .lens.beside-pad { left: max(124px, min(22%, 156px)); right: 112px; flex-wrap: wrap; }
   ha-card.fullscreen .icon-btn { width: 44px; height: 44px; }
+  ha-card.fullscreen .bottom-right { right: 12px; bottom: 12px; }
+  ha-card.fullscreen .audio { left: 12px; bottom: 12px; }
+  ha-card.fullscreen .audio.above-pad { bottom: max(130px, var(--pad-clearance, 122px)); }
+  ha-card.fullscreen .menu { right: 12px; bottom: 64px; }
   ha-card.fullscreen .status { top: 60px; }
   ha-card.fullscreen .chips button { height: 36px; min-width: 36px; }
   .stage { position: relative; container-type: inline-size; background: #000; color: #fff;
@@ -549,8 +665,9 @@ const STYLE = `
   .pad button.active, .lens button.active-press { color: var(--primary-color, #03a9f4); }
   .pad ha-icon { --mdc-icon-size: 26px; }
 
-  .lens { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 6px; }
-  .lens.beside-pad { left: 124px; transform: none; }
+  .lens { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); display: flex; align-items: center;
+    justify-content: center; flex-wrap: wrap; gap: 6px; max-width: calc(100% - 200px); }
+  .lens.beside-pad { left: 124px; right: 100px; max-width: none; justify-content: flex-start; transform: none; }
   .chips { display: flex; gap: 2px; border-radius: 999px; padding: 3px; }
   .chips button { min-width: 34px; height: 28px; padding: 0 9px; border-radius: 999px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .chips button:hover:not(:disabled) { background: rgba(255, 255, 255, .14); }
@@ -564,8 +681,22 @@ const STYLE = `
 
   .hint { position: absolute; left: 50%; bottom: 48px; transform: translateX(-50%); padding: 4px 10px; border-radius: 999px; font-size: 11.5px; white-space: nowrap; }
 
-  .menu { position: absolute; right: 66px; top: 50%; transform: translateY(-50%); width: 236px; max-width: calc(100% - 84px);
-    max-height: calc(100% - 20px); overflow-y: auto; border-radius: 14px; padding: 4px 0; overscroll-behavior: contain; }
+  .bottom-right { position: absolute; right: 10px; bottom: 10px; display: inline-flex; align-items: center; gap: 2px;
+    border-radius: 999px; padding: 2px; z-index: 2; }
+  .bottom-right.subtle { opacity: .72; background: rgba(20, 22, 26, .38); transition: opacity .15s ease, background .15s ease; }
+  .bottom-right.subtle:hover, .bottom-right.subtle:focus-within { opacity: 1; background: rgba(20, 22, 26, .62); }
+
+  .audio { position: absolute; left: 10px; bottom: 10px; display: inline-flex; align-items: center;
+    border-radius: 999px; padding: 2px; z-index: 2; }
+  .audio.above-pad { bottom: var(--pad-clearance, 122px); }
+  .audio-slider-wrap { display: inline-flex; align-items: center; width: 0; overflow: hidden; opacity: 0; padding: 0;
+    transition: width .18s ease, opacity .15s ease, padding .18s ease; }
+  .audio:hover .audio-slider-wrap, .audio:focus-within .audio-slider-wrap, .audio.open .audio-slider-wrap {
+    width: 92px; opacity: 1; padding: 0 10px 0 4px; }
+  .audio-slider { width: 78px; margin: 0; accent-color: var(--primary-color, #03a9f4); cursor: pointer; }
+
+  .menu { position: absolute; right: 10px; bottom: 54px; width: 236px; max-width: calc(100% - 24px);
+    max-height: calc(100% - 108px); overflow-y: auto; border-radius: 14px; padding: 4px 0; overscroll-behavior: contain; z-index: 3; }
   .menu .row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px 14px; text-align: left; }
   .menu .row + .row { border-top: 1px solid rgba(255, 255, 255, .08); }
   .menu .row:hover:not(:disabled) { background: rgba(255, 255, 255, .08); }
@@ -582,9 +713,13 @@ const STYLE = `
   @container (max-width: 420px) {
     .pad { width: 88px; height: 88px; left: 8px; bottom: 8px; }
     .pad ha-icon { --mdc-icon-size: 22px; }
-    .lens.beside-pad { left: 104px; }
+    .lens { max-width: calc(100% - 176px); }
+    .lens.beside-pad { left: 104px; right: 92px; max-width: none; }
     .strip button { width: 46px; font-size: 0; gap: 0; padding: 7px 0; }
-    .menu { right: 58px; }
+    .bottom-right { right: 8px; bottom: 8px; }
+    .audio { left: 8px; bottom: 8px; }
+    .audio.above-pad { --pad-clearance: 104px; }
+    .menu { right: 8px; bottom: 50px; }
     .status { max-width: calc(100% - 80px); top: 44px; left: 8px; }
     .chips button { min-width: 30px; height: 26px; padding: 0 7px; }
     .pane-label { left: 8px; font-size: 11px; }
@@ -593,9 +728,16 @@ const STYLE = `
     .pad { width: 128px; height: 128px; left: 16px; bottom: 16px; }
     .pad ha-icon { --mdc-icon-size: 30px; }
     .lens { bottom: 16px; }
-    .lens.beside-pad { left: 156px; }
+    .lens.beside-pad { left: 156px; right: 112px; }
+    .bottom-right { right: 16px; bottom: 16px; }
+    .audio { left: 16px; bottom: 16px; }
+    .audio.above-pad { --pad-clearance: 152px; }
+    .menu { right: 16px; bottom: 60px; }
   }
-  @media (prefers-reduced-motion: reduce) { .spin { animation-duration: 2.4s; } .zoom-pill { transition: none; } }
+  @media (prefers-reduced-motion: reduce) {
+    .spin { animation-duration: 2.4s; }
+    .zoom-pill, .stage.swipe-snap, ha-card.fullscreen.swipe-snap, .audio-slider-wrap, .bottom-right.subtle { transition: none; }
+  }
 `;
 
 const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -659,6 +801,20 @@ export class EufyLiveCard extends BaseElement {
     this._zoomPillTimer = null;
     this._zoomResizeObserver = null;
     this._zoomListenersAttached = false;
+    this._swipeSnapTimer = null;
+    this._muted = true;
+    this._volume = readSavedVolume();
+    this._audioSliderOpen = false;
+    this._mediaVideo = null;
+    this._mediaObservers = [];
+    this._observedRoots = new Set();
+    this._pendingMediaTags = new Set();
+    this._onMediaSync = () => this._applyAudioToMedia();
+    this._onTouchCancel = () => {
+      this._pointers.clear();
+      this._gesture = null;
+      this._resetSwipe(false);
+    };
     this._onFullscreenChange = () => {
       if (this.shadowRoot.fullscreenElement !== this._card) this._setFullscreen(null);
     };
@@ -765,6 +921,8 @@ export class EufyLiveCard extends BaseElement {
     this._zoomPill = root.querySelector(".zoom-pill");
     this._overlay.addEventListener("click", (event) => this._onClick(event));
     this._overlay.addEventListener("change", (event) => this._onChange(event));
+    this._overlay.addEventListener("input", (event) => this._onInput(event));
+    this._overlay.addEventListener("focusout", (event) => this._onFocusOut(event));
   }
 
   _setFullscreen(mode) {
@@ -810,6 +968,7 @@ export class EufyLiveCard extends BaseElement {
     }
     if (!this.isConnected) return;
     const restoreFocus = this.shadowRoot.activeElement?.dataset?.action === "fullscreen";
+    if (mode && restoreFocus && this._controlsHidden) this._controlsHidden = false;
     this._overlay.innerHTML = this._overlayHtml();
     if (restoreFocus) this._overlay.querySelector('[data-action="fullscreen"]')?.focus({ preventScroll: true });
   }
@@ -826,6 +985,7 @@ export class EufyLiveCard extends BaseElement {
     // .stage still clear active pointer state.
     doc?.addEventListener("pointerup", this._onPointerUp);
     doc?.addEventListener("pointercancel", this._onPointerUp);
+    doc?.addEventListener("touchcancel", this._onTouchCancel);
     const ResizeObs = doc?.defaultView?.ResizeObserver ?? globalThis.ResizeObserver;
     if (ResizeObs && this._videoHost) {
       this._zoomResizeObserver = new ResizeObs(() => this._reclampZoom());
@@ -843,10 +1003,38 @@ export class EufyLiveCard extends BaseElement {
       this._stage.removeEventListener("dblclick", this._onDblClick);
       doc?.removeEventListener("pointerup", this._onPointerUp);
       doc?.removeEventListener("pointercancel", this._onPointerUp);
+      doc?.removeEventListener("touchcancel", this._onTouchCancel);
     }
     this._zoomResizeObserver?.disconnect();
     this._zoomResizeObserver = null;
+    this._resetSwipe(false);
     this._resetZoom(false);
+  }
+
+  _clearSwipeSnap() {
+    clearTimeout(this._swipeSnapTimer);
+    this._swipeSnapTimer = null;
+    this._stage?.classList?.toggle("swipe-snap", false);
+    this._card?.classList?.toggle("swipe-snap", false);
+  }
+
+  _resetSwipe(animate = false) {
+    this._clearSwipeSnap();
+    this._stage?.classList?.toggle("swiping", false);
+    if (animate) {
+      this._stage?.classList?.toggle("swipe-snap", true);
+      this._card?.classList?.toggle("swipe-snap", true);
+      this._swipeSnapTimer = setTimeout(() => {
+        this._swipeSnapTimer = null;
+        this._stage?.classList?.toggle("swipe-snap", false);
+        this._card?.classList?.toggle("swipe-snap", false);
+      }, SWIPE_SNAP_MS);
+    }
+    if (this._stage?.style) this._stage.style.transform = "";
+    if (this._card?.style) {
+      this._card.style.background = "";
+      this._card.style.removeProperty?.("--eufy-backdrop-alpha");
+    }
   }
 
   _clearTapTimer() {
@@ -911,6 +1099,7 @@ export class EufyLiveCard extends BaseElement {
       this._controlsHidden = true;
       this._menu = null;
       this._confirm = null;
+      this._audioSliderOpen = false;
       this._render(true);
     }
     if (showPill && (changed || this._zoom.scale > ZOOM_MIN)) this._showZoomPill();
@@ -971,7 +1160,7 @@ export class EufyLiveCard extends BaseElement {
     if (!target || target === this._stage || target === this._videoHost) return true;
     if (target.classList?.contains("catcher")) return true;
     if (target.closest) {
-      const control = target.closest("button, select, input, .menu, .pad, .lens, .strip, .top, .status");
+      const control = target.closest("button, select, input, label, .menu, .pad, .lens, .strip, .top, .status, .bottom-right, .audio");
       if (control) return !!control.classList?.contains("catcher");
     }
     return true;
@@ -1003,6 +1192,7 @@ export class EufyLiveCard extends BaseElement {
     if (event.pointerType === "mouse" && event.button !== undefined && event.button !== 0) return;
     this._pointers.set(event.pointerId, { x: event.clientX, y: event.clientY, type: event.pointerType });
     if (this._pointers.size >= 2) {
+      this._resetSwipe(false);
       this._clearTapTimer();
       this._lastTap = null;
       this._suppressClickUntil = Date.now() + SYNTHETIC_CLICK_GUARD_MS;
@@ -1016,15 +1206,20 @@ export class EufyLiveCard extends BaseElement {
     } else {
       // Do not capture on initial single-pointer press; capturing on .stage
       // retargets the subsequent click away from .overlay/.catcher.
+      this._clearSwipeSnap();
       this._suppressClickUntil = 0;
       this._gesture = {
         type: "pan",
         pointerId: event.pointerId,
+        pointerType: event.pointerType,
         startX: event.clientX,
         startY: event.clientY,
         lastX: event.clientX,
         lastY: event.clientY,
+        startTime: Date.now(),
         moved: false,
+        swipeAxis: null,
+        swipeDy: 0,
       };
     }
   }
@@ -1068,6 +1263,41 @@ export class EufyLiveCard extends BaseElement {
       }
       this._gesture.lastX = event.clientX;
       this._gesture.lastY = event.clientY;
+    } else if (this._pointers.size === 1 && this._gesture?.type === "pan" && this._zoom.scale <= ZOOM_MIN
+        && !this._gesture.fromPinch && this._gesture.pointerType !== "mouse") {
+      if (this._gesture.swipeAxis === "horizontal") return;
+      const dx = event.clientX - this._gesture.startX;
+      const dy = event.clientY - this._gesture.startY;
+      if (!this._gesture.swipeAxis) {
+        const evalResult = evaluateSwipeDismiss({ dx, dy, durationMs: Date.now() - this._gesture.startTime, scale: this._zoom.scale });
+        if (evalResult.axis === "horizontal") {
+          this._gesture.swipeAxis = "horizontal";
+          return;
+        }
+        if (evalResult.axis === "vertical") {
+          this._gesture.swipeAxis = "vertical";
+          this._gesture.moved = true;
+          this._suppressClickUntil = Date.now() + SYNTHETIC_CLICK_GUARD_MS;
+          this._capturePointer(event.pointerId);
+          this._clearTapTimer();
+          this._lastTap = null;
+        }
+      }
+      if (this._gesture.swipeAxis === "vertical") {
+        const clampedDy = Math.max(0, dy);
+        this._gesture.swipeDy = clampedDy;
+        const { progress } = evaluateSwipeDismiss({ dx: 0, dy: clampedDy, durationMs: 0, scale: this._zoom.scale });
+        this._stage?.classList?.toggle("swiping", true);
+        this._stage?.classList?.toggle("swipe-snap", false);
+        if (this._stage?.style) this._stage.style.transform = `translateY(${clampedDy}px)`;
+        if (this._card?.style) {
+          const alpha = Math.max(0.15, 1 - progress * 0.85);
+          this._card.style.setProperty?.("--eufy-backdrop-alpha", alpha.toFixed(3));
+          this._card.style.background = `rgba(0, 0, 0, ${alpha.toFixed(3)})`;
+        }
+      }
+      this._gesture.lastX = event.clientX;
+      this._gesture.lastY = event.clientY;
     }
   }
 
@@ -1088,11 +1318,16 @@ export class EufyLiveCard extends BaseElement {
           this._gesture = {
             type: "pan",
             pointerId: id,
+            pointerType: remaining.type,
             startX: remaining.x,
             startY: remaining.y,
             lastX: remaining.x,
             lastY: remaining.y,
+            startTime: Date.now(),
             moved: true,
+            fromPinch: true,
+            swipeAxis: null,
+            swipeDy: 0,
           };
         } else {
           this._gesture = null;
@@ -1105,8 +1340,27 @@ export class EufyLiveCard extends BaseElement {
       return;
     }
     if (this._gesture?.type === "pan") {
-      const wasMoved = this._gesture.moved;
+      const gesture = this._gesture;
+      const wasMoved = gesture.moved;
       this._gesture = null;
+      if (gesture.swipeAxis === "vertical") {
+        this._suppressClickUntil = Date.now() + SYNTHETIC_CLICK_GUARD_MS;
+        if (event.type === "pointercancel") {
+          this._resetSwipe(false);
+          return;
+        }
+        const dy = Math.max(0, event.clientY - gesture.startY);
+        const durationMs = Math.max(1, Date.now() - gesture.startTime);
+        const result = evaluateSwipeDismiss({ dx: 0, dy, durationMs, scale: this._zoom.scale });
+        if (result.dismiss) {
+          this._resetSwipe(false);
+          if (this._fullscreen === "native") this._exitNativeFullscreen();
+          else if (this._fullscreen === "fallback") this._setFullscreen(null);
+        } else {
+          this._resetSwipe(true);
+        }
+        return;
+      }
       if (wasMoved) {
         this._suppressClickUntil = Date.now() + SYNTHETIC_CLICK_GUARD_MS;
       } else if (event.type === "pointerup" && pointer?.type === "touch") {
@@ -1247,6 +1501,8 @@ export class EufyLiveCard extends BaseElement {
     this._menu = null;
     this._confirm = null;
     this._ids = null;
+    this._audioSliderOpen = false;
+    this._muted = true;
     this._live = this._config?.autoplay !== false;
     this._controller.reset();
     if (!this.shadowRoot) return;
@@ -1257,6 +1513,10 @@ export class EufyLiveCard extends BaseElement {
   async _startVideo(view) {
     if (!this.shadowRoot || !this._hass || !this._camera) return;
     const token = ++this._videoToken;
+    this._detachAudioMedia();
+    this._muted = true;
+    this._volume = readSavedVolume();
+    this._audioSliderOpen = false;
     const layout = pictureLayout(view ?? this._viewState(), this._config?.aspect_ratio);
     this._videoStacked = layout.stacked;
     this._stage.classList.toggle("stacked", layout.stacked);
@@ -1279,6 +1539,8 @@ export class EufyLiveCard extends BaseElement {
     this._videoEl = element;
     this._videoHost.replaceChildren(element);
     this._reclampZoom();
+    if (this._live) this._attachAudioMedia();
+    if (this._hasLiveAudio()) this._render(true);
   }
 
   /** The shown camera's Camera view option, if it has one. */
@@ -1289,8 +1551,121 @@ export class EufyLiveCard extends BaseElement {
 
   _stopVideo() {
     this._videoToken += 1;
+    this._detachAudioMedia();
     this._videoEl = null;
     this._videoHost?.replaceChildren();
+  }
+
+  _hasLiveAudio() {
+    return Boolean(
+      this._live
+      && this._videoEl
+      && this._controls.liveAudio
+      && this._hass?.states?.[this._controls.liveAudio]?.state === "on"
+    );
+  }
+
+  _attachAudioMedia() {
+    if (!this._videoEl) return;
+    this._scanAudioMedia();
+  }
+
+  _observeMediaTree(root, depth = 0, isShadow = false) {
+    if (!root || depth > 8) return;
+    const MutObs = this.ownerDocument?.defaultView?.MutationObserver ?? globalThis.MutationObserver;
+    const isRootContainer = root === this._videoEl || isShadow;
+    if (MutObs && isRootContainer && !this._observedRoots.has(root)
+        && (typeof root.nodeType === "number" || root.childNodes || root.children)) {
+      this._observedRoots.add(root);
+      try {
+        const obs = new MutObs(() => this._scanAudioMedia());
+        obs.observe(root, { childList: true, subtree: true });
+        this._mediaObservers.push(obs);
+      } catch {
+        // Non-DOM test doubles do not need MutationObserver.
+      }
+    }
+    const tag = typeof root.tagName === "string" ? root.tagName.toLowerCase() : "";
+    const registry = this.ownerDocument?.defaultView?.customElements ?? globalThis.customElements;
+    if (tag.includes("-") && !root.shadowRoot && registry?.whenDefined && !this._pendingMediaTags.has(tag)) {
+      this._pendingMediaTags.add(tag);
+      registry.whenDefined(tag).then(() => {
+        if (this._videoEl && this.isConnected) this._scanAudioMedia();
+      }).catch(() => {});
+    }
+    if (root.shadowRoot) this._observeMediaTree(root.shadowRoot, depth + 1, true);
+    const children = root.children ?? root.childNodes ?? [];
+    for (const child of children) {
+      if (child && typeof child === "object") this._observeMediaTree(child, depth + 1, false);
+    }
+  }
+
+  _scanAudioMedia() {
+    if (!this._videoEl) return;
+    this._observeMediaTree(this._videoEl);
+    const video = findVideoElement(this._videoEl);
+    if (video && video !== this._mediaVideo) this._bindMediaVideo(video);
+  }
+
+  _bindMediaVideo(video) {
+    if (this._mediaVideo && this._mediaVideo !== video) {
+      this._mediaVideo.removeEventListener?.("loadedmetadata", this._onMediaSync);
+      this._mediaVideo.removeEventListener?.("play", this._onMediaSync);
+    }
+    this._mediaVideo = video;
+    video.addEventListener?.("loadedmetadata", this._onMediaSync);
+    video.addEventListener?.("play", this._onMediaSync);
+    this._applyAudioToMedia();
+  }
+
+  _applyAudioToMedia() {
+    if (!this._mediaVideo && this._videoEl) {
+      const found = findVideoElement(this._videoEl);
+      if (found) {
+        this._bindMediaVideo(found);
+        return;
+      }
+    }
+    if (!this._mediaVideo) return;
+    this._mediaVideo.muted = this._muted;
+    if (!this._muted && !isIosMuteOnly()) {
+      try {
+        this._mediaVideo.volume = this._volume;
+      } catch {
+        // Read-only volume on restricted platforms.
+      }
+    }
+  }
+
+  _detachAudioMedia() {
+    if (this._mediaVideo) {
+      this._mediaVideo.removeEventListener?.("loadedmetadata", this._onMediaSync);
+      this._mediaVideo.removeEventListener?.("play", this._onMediaSync);
+      this._mediaVideo = null;
+    }
+    for (const obs of this._mediaObservers) obs.disconnect?.();
+    this._mediaObservers = [];
+    this._observedRoots.clear();
+    this._pendingMediaTags.clear();
+  }
+
+  _syncAudioUi() {
+    if (!this._overlay?.querySelector) return;
+    const t = this._controller.text;
+    const muteBtn = this._overlay.querySelector('[data-action="audio-mute"]');
+    if (muteBtn) {
+      const label = this._muted ? t.unmute : t.mute;
+      const glyph = this._muted ? "mdi:volume-off" : (this._volume < 0.5 ? "mdi:volume-medium" : "mdi:volume-high");
+      muteBtn.setAttribute?.("title", label);
+      muteBtn.setAttribute?.("aria-label", label);
+      muteBtn.setAttribute?.("aria-pressed", String(this._muted));
+      const iconEl = muteBtn.querySelector?.("ha-icon");
+      iconEl?.setAttribute?.("icon", glyph);
+    }
+    const slider = this._overlay.querySelector('[data-action="audio-volume"]');
+    if (slider) slider.value = String(this._muted ? 0 : this._volume);
+    const group = this._overlay.querySelector(".audio");
+    group?.classList?.toggle("open", this._audioSliderOpen && !isIosMuteOnly());
   }
 
   /** Entities on the shown camera's device. The registry object changes only when entities do. */
@@ -1319,6 +1694,7 @@ export class EufyLiveCard extends BaseElement {
     if (!force && signature === this._signature) return;
     this._signature = signature;
     this._controls = findControls(this._hass, this._camera);
+    if (!this._hasLiveAudio()) this._audioSliderOpen = false;
 
     // A new Camera view changes the picture's shape. The lens change restarts
     // video itself, so only a change made elsewhere restarts it here.
@@ -1371,8 +1747,13 @@ export class EufyLiveCard extends BaseElement {
     // A tap on the picture itself hides or shows the controls, as in the eufy
     // app. The catcher sits under every control, so only empty picture hits it.
     const hidden = this._controlsHidden;
+    const fullscreenLabel = this._fullscreen ? t.exit_fullscreen : t.enter_fullscreen;
+    const fullscreenBtn = `<button class="icon-btn" data-action="fullscreen" title="${escapeHtml(fullscreenLabel)}" aria-label="${escapeHtml(t.fullscreen)}" aria-pressed="${!!this._fullscreen}">${icon(this._fullscreen ? "mdi:fullscreen-exit" : "mdi:fullscreen")}</button>`;
     parts.push(`<button class="catcher" data-action="toggle-controls" aria-label="${escapeHtml(hidden ? t.show_controls : t.hide_controls)}" aria-pressed="${hidden}"></button>`);
     if (hidden) {
+      if (!this._fullscreen) {
+        parts.push(`<div class="bottom-right glass subtle">${fullscreenBtn}</div>`);
+      }
       const status = this._controller.status;
       if (status) parts.push(this._statusHtml(status));
       return parts.join("");
@@ -1381,11 +1762,9 @@ export class EufyLiveCard extends BaseElement {
       ? `<span class="chev">${icon("mdi:chevron-down")}</span><select data-action="camera" aria-label="${escapeHtml(t.camera)}">${cameras
         .map((id) => `<option value="${escapeHtml(id)}"${id === this._camera ? " selected" : ""}>${escapeHtml(friendlyName(hass, id))}</option>`).join("")}</select>`
       : "";
-    const fullscreenLabel = this._fullscreen ? t.exit_fullscreen : t.enter_fullscreen;
     parts.push(`<div class="top"><div class="title"><span class="name">${escapeHtml(cameraName)}</span>${picker}</div><div class="actions glass">${
       c.siren ? `<button class="icon-btn" data-action="siren" title="${escapeHtml(t.siren)}" aria-label="${escapeHtml(t.siren)}"${busy ? " disabled" : ""}>${icon("mdi:alarm-light-outline")}</button>` : ""
     }<button class="icon-btn" data-action="toggle-controls" title="${escapeHtml(t.hide_controls)}" aria-label="${escapeHtml(t.hide_controls)}">${icon("mdi:eye-off-outline")}</button>
-      <button class="icon-btn" data-action="fullscreen" title="${escapeHtml(fullscreenLabel)}" aria-label="${escapeHtml(t.fullscreen)}" aria-pressed="${!!this._fullscreen}">${icon(this._fullscreen ? "mdi:fullscreen-exit" : "mdi:fullscreen")}</button>
       <button class="icon-btn" data-action="settings" title="${escapeHtml(t.settings)}" aria-label="${escapeHtml(t.settings)}">${icon("mdi:cog-outline")}</button></div></div>`);
 
     if (!this._live) {
@@ -1400,9 +1779,9 @@ export class EufyLiveCard extends BaseElement {
         + `<span class="pane-label lower glass">${escapeHtml(this._optionLabel(view, "movable"))}</span>`);
     }
 
-    parts.push(`<div class="strip glass">${
-      hasPan ? `<button data-action="pad" aria-pressed="${this._padOpen}" aria-label="${escapeHtml(t.pan_tilt)}">${icon("mdi:arrow-all")}<span>${escapeHtml(t.pan_tilt_short)}</span></button>` : ""
-    }<button data-action="menu" aria-expanded="${this._menu !== null}" aria-label="${escapeHtml(t.more)}">${icon("mdi:dots-horizontal")}<span>${escapeHtml(t.more_short)}</span></button></div>`);
+    if (hasPan) {
+      parts.push(`<div class="strip glass"><button data-action="pad" aria-pressed="${this._padOpen}" aria-label="${escapeHtml(t.pan_tilt)}">${icon("mdi:arrow-all")}<span>${escapeHtml(t.pan_tilt_short)}</span></button></div>`);
+    }
 
     const padShown = hasPan && this._padOpen;
     if (padShown) {
@@ -1413,6 +1792,26 @@ export class EufyLiveCard extends BaseElement {
         this._controller.pending && Object.values(c.pan).includes(this._controller.pending) ? '<span class="spin"></span>' : ""
       }</span>${arrow("right", "mdi:menu-right", t.pan_right)}${arrow("down", "mdi:menu-down", t.pan_down)}</div>`);
     }
+
+    if (this._hasLiveAudio()) {
+      const muteOnly = isIosMuteOnly();
+      const effectiveVolume = this._muted ? 0 : this._volume;
+      const muteGlyph = this._muted ? "mdi:volume-off" : (this._volume < 0.5 ? "mdi:volume-medium" : "mdi:volume-high");
+      const muteLabel = this._muted ? t.unmute : t.mute;
+      const sliderHtml = muteOnly
+        ? ""
+        : `<span class="audio-slider-wrap"><input class="audio-slider" type="range" min="0" max="1" step="0.05" value="${effectiveVolume}" data-action="audio-volume" aria-label="${escapeHtml(t.volume)}"></span>`;
+      parts.push(`<div class="audio glass${padShown ? " above-pad" : ""}${this._audioSliderOpen && !muteOnly ? " open" : ""}" role="group" aria-label="${escapeHtml(t.audio)}"><button class="icon-btn" data-action="audio-mute" title="${escapeHtml(muteLabel)}" aria-label="${escapeHtml(muteLabel)}" aria-pressed="${this._muted}">${icon(muteGlyph)}</button>${sliderHtml}</div>`);
+    }
+
+    const hasMore = Boolean(
+      c.night || c.quality || c.tracking || c.trackingOn || c.trackingOff
+      || c.cruise || c.cruiseOn || c.cruiseOff || c.presets.length || c.lightOn || c.lightOff
+    );
+    const moreBtn = hasMore
+      ? `<button class="icon-btn" data-action="menu" title="${escapeHtml(t.more)}" aria-label="${escapeHtml(t.more)}" aria-expanded="${this._menu !== null}">${icon("mdi:dots-horizontal")}</button>`
+      : "";
+    parts.push(`<div class="bottom-right glass">${moreBtn}${fullscreenBtn}</div>`);
 
     const lensParts = [];
     if (c.view) {
@@ -1527,6 +1926,33 @@ export class EufyLiveCard extends BaseElement {
 
   _onChange(event) {
     if (event.target?.dataset?.action === "camera") this._selectCamera(event.target.value);
+    else if (event.target?.dataset?.action === "audio-volume") this._handleVolumeInput(event.target.value);
+  }
+
+  _onInput(event) {
+    if (event.target?.dataset?.action === "audio-volume") this._handleVolumeInput(event.target.value);
+  }
+
+  _onFocusOut(event) {
+    if (!this._audioSliderOpen) return;
+    const next = event.relatedTarget;
+    if (next?.closest?.(".audio")) return;
+    this._audioSliderOpen = false;
+    this._syncAudioUi();
+  }
+
+  _handleVolumeInput(rawValue) {
+    const val = Number(rawValue);
+    if (!Number.isFinite(val)) return;
+    if (val <= 0) {
+      this._muted = true;
+    } else {
+      this._muted = false;
+      const saved = writeSavedVolume(val);
+      if (saved !== null) this._volume = saved;
+    }
+    this._applyAudioToMedia();
+    this._syncAudioUi();
   }
 
   async _onClick(event) {
@@ -1534,6 +1960,10 @@ export class EufyLiveCard extends BaseElement {
     if (!target || target.disabled) return;
     const { action, entity, option, level, menu } = target.dataset;
     if (action !== "toggle-controls") this._clearTapTimer();
+    if (action !== "audio-mute" && action !== "audio-volume" && action !== "toggle-controls" && this._audioSliderOpen) {
+      this._audioSliderOpen = false;
+      this._syncAudioUi();
+    }
     const controller = this._controller;
     switch (action) {
       case "settings":
@@ -1570,6 +2000,19 @@ export class EufyLiveCard extends BaseElement {
         return;
       case "fullscreen":
         return this._toggleFullscreen();
+      case "audio-mute": {
+        this._muted = !this._muted;
+        const isTouchLike = event.pointerType === "touch"
+          || Boolean(this.ownerDocument?.defaultView?.matchMedia?.("(hover: none)")?.matches);
+        if (!isIosMuteOnly() && isTouchLike) this._audioSliderOpen = !this._muted;
+        else this._audioSliderOpen = false;
+        this._applyAudioToMedia();
+        if (this._overlay?.querySelector) {
+          this._syncAudioUi();
+          return;
+        }
+        break;
+      }
       case "pad":
         this._padOpen = !this._padOpen;
         break;
@@ -1639,6 +2082,11 @@ export class EufyLiveCard extends BaseElement {
   }
 
   _toggleControls() {
+    if (this._audioSliderOpen) {
+      this._audioSliderOpen = false;
+      this._render(true);
+      return;
+    }
     if (this._menu !== null || this._confirm !== null) {
       this._menu = null;
       this._confirm = null;
